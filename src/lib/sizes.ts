@@ -16,37 +16,42 @@ const RETRY_UNKNOWN_MS = 60_000;
 const failedAt = new Map<string, number>();
 const isMissing = (u: string) => !known.has(u) || (known.get(u) == null && Date.now() - (failedAt.get(u) ?? 0) > RETRY_UNKNOWN_MS);
 
-/** File sizes for download links, fetched once per link and shared across components. */
+const inflight = new Set<string>();
+const waiters = new Set<() => void>();
+const notifyAll = () => waiters.forEach((fn) => fn());
+
+/** File sizes for download links, fetched once per link and shared (including in-flight requests) across components. */
 export function useSizes(urls: string[]) {
   const key = urls.join('\n');
   const [, setTick] = useState(0);
-  const [pending, setPending] = useState<Set<string>>(new Set());
   useEffect(() => {
-    const missing = urls.filter(isMissing);
-    if (!missing.length || !ocean) return;
-    let alive = true;
-    setPending(new Set(missing));
-    ocean
-      .sourceSizes(missing)
-      .then((r) => {
-        for (const [u, s] of Object.entries(r)) {
-          known.set(u, s);
-          if (s == null) failedAt.set(u, Date.now());
-        }
-      })
-      .catch(() => missing.forEach((u) => (known.set(u, null), failedAt.set(u, Date.now()))))
-      .finally(() => {
-        if (!alive) return;
-        setPending(new Set());
-        setTick((t) => t + 1);
-      });
+    const bump = () => setTick((t) => t + 1);
+    waiters.add(bump);
+    const missing = urls.filter((u) => isMissing(u) && !inflight.has(u));
+    if (missing.length && ocean) {
+      missing.forEach((u) => inflight.add(u));
+      bump();
+      ocean
+        .sourceSizes(missing)
+        .then((r) => {
+          for (const [u, s] of Object.entries(r)) {
+            known.set(u, s);
+            if (s == null) failedAt.set(u, Date.now());
+          }
+        })
+        .catch(() => missing.forEach((u) => (known.set(u, null), failedAt.set(u, Date.now()))))
+        .finally(() => {
+          missing.forEach((u) => inflight.delete(u));
+          notifyAll();
+        });
+    }
     return () => {
-      alive = false;
+      waiters.delete(bump);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
   return (url: string): SizeState => {
-    if (pending.has(url) || !known.has(url)) return { state: 'loading' };
+    if (inflight.has(url) || !known.has(url)) return { state: 'loading' };
     const text = formatSize(known.get(url));
     return text ? { state: 'known', text } : { state: 'unknown' };
   };

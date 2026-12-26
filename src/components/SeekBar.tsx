@@ -23,10 +23,12 @@ export function SeekBar(p: Props) {
   const [thumb, setThumb] = useState<string | null>(null);
   const cache = useRef(new Map<number, string | null>());
   const timer = useRef<number>();
+  const thumbReq = useRef(0);
 
   useEffect(() => {
     cache.current.clear();
     setThumb(null);
+    return () => window.clearTimeout(timer.current);
   }, [p.duration, p.thumbnail]);
 
   useEffect(() => {
@@ -34,15 +36,18 @@ export function SeekBar(p: Props) {
     // 2-second buckets keep ffmpeg calls down while scrubbing across the bar.
     const bucket = Math.floor(hover.t / 2) * 2;
     if (cache.current.has(bucket)) {
+      thumbReq.current++;
       setThumb(cache.current.get(bucket)!);
       return;
     }
     window.clearTimeout(timer.current);
+    const reqId = ++thumbReq.current;
     timer.current = window.setTimeout(async () => {
       const img = await p.thumbnail!(bucket);
       cache.current.set(bucket, img);
-      setThumb(img);
+      if (reqId === thumbReq.current) setThumb(img);
     }, 60);
+    return () => window.clearTimeout(timer.current);
   }, [hover?.t, p.thumbnail]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const chapter = hover ? [...p.chapters].reverse().find((c) => hover.t >= c.start) : undefined;

@@ -13,6 +13,15 @@ export function idFromUrl(url: string) {
   return /^\d+$/.test(parts[0]) ? parts[0] : parts.join('/');
 }
 
+function safeUrl(href: string | undefined, base: string): URL | null {
+  if (!href) return null;
+  try {
+    return new URL(href, base);
+  } catch {
+    return null;
+  }
+}
+
 /** Real image URL: lazy-loaders (LiteSpeed, Splide) keep it in data-* while `src` holds a placeholder. */
 export function imgUrl(img: HTMLElement | null | undefined): string | undefined {
   if (!img) return undefined;
@@ -22,7 +31,7 @@ export function imgUrl(img: HTMLElement | null | undefined): string | undefined 
     img.getAttribute('data-splide-lazy'),
     img.getAttribute('data-original'),
     img.getAttribute('src'),
-    (img.getAttribute('data-srcset') ?? img.getAttribute('srcset'))?.split(',')[0]?.trim().split(' ')[0],
+    (img.getAttribute('data-srcset') || img.getAttribute('srcset'))?.split(',')[0]?.trim().split(' ')[0],
   ];
   return candidates.find((u): u is string => !!u && !u.startsWith('data:') && /^(https?:)?\/\//.test(u.trim()))?.trim();
 }
@@ -45,7 +54,10 @@ export function parseTrending(html: string, baseUrl: string): OnlineTitle[] {
   const out: OnlineTitle[] = [];
   const seen = new Set<string>();
   covers.forEach((slide, i) => {
-    const links = slide.querySelectorAll('a[href]').map((a) => ({ a, url: new URL(a.getAttribute('href')!, baseUrl) }));
+    const links = slide
+      .querySelectorAll('a[href]')
+      .map((a) => ({ a, url: safeUrl(a.getAttribute('href'), baseUrl) }))
+      .filter((x): x is { a: HTMLElement; url: URL } => !!x.url);
     const link = links.find(({ url }) => TITLE_PATH.test(url.pathname) && url.host.replace(/^www\./, '') === host.replace(/^www\./, '')) ?? links[0];
     if (!link) return;
     const pageUrl = link.url.toString();
@@ -387,8 +399,8 @@ export function parseSearchPage(html: string, baseUrl: string): OnlineTitle[] {
   const out: OnlineTitle[] = [];
   const seen = new Set<string>();
   for (const a of main.querySelectorAll('a[href]')) {
-    const url = new URL(a.getAttribute('href')!, baseUrl);
-    if (!TITLE_PATH.test(url.pathname) || seen.has(url.toString())) continue;
+    const url = safeUrl(a.getAttribute('href'), baseUrl);
+    if (!url || !TITLE_PATH.test(url.pathname) || seen.has(url.toString())) continue;
     let box: HTMLElement | null = a;
     for (let i = 0; i < 4 && box && !box.querySelector('img'); i++) box = box.parentNode as HTMLElement | null;
     const img = box?.querySelector('img');

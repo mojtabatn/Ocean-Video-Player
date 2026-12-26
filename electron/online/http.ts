@@ -92,6 +92,8 @@ export function setSiteBase(base: string) {
   siteBase = base.replace(/\/$/, '');
 }
 
+let loginWallHits = 0;
+
 export function onAccountChange(fn: (s: AccountStatus) => void) {
   listeners.add(fn);
 }
@@ -280,6 +282,7 @@ export async function getPage(url: string, isUsable: (html: string) => boolean, 
     const html = await res.text();
     seen.fetch = headerNote([`GET ${url}`, `status ${res.status}`, ...[...res.headers.entries()].map(([k, v]) => `${k}: ${v}`)]) + html;
     if (res.ok && isUsable(html)) {
+      loginWallHits = 0;
       keepCookies(); // the site may have refreshed its cookies
       return html;
     }
@@ -315,6 +318,7 @@ export async function getPage(url: string, isUsable: (html: string) => boolean, 
         )
         .catch(() => '');
       if (isUsable(rendered)) {
+        loginWallHits = 0;
         if (fetchProblem === 'sign-in page') preferPageLoad = true;
         keepCookies();
         return rendered;
@@ -328,9 +332,17 @@ export async function getPage(url: string, isUsable: (html: string) => boolean, 
   }
 
   if (isLoginWall(rendered)) {
-    await sessionEnded({ ...seen, rendered });
-    throw new SiteError(SIGNED_OUT);
+    // Only clear stored cookies if two checks in a row confirm the login wall, so a transient challenge or redirect never signs the user out.
+    loginWallHits++;
+    if (loginWallHits >= 2) {
+      loginWallHits = 0;
+      await sessionEnded({ ...seen, rendered });
+      throw new SiteError(SIGNED_OUT);
+    }
+    const file = await dump(name, { ...seen, rendered }).catch(() => '');
+    throw new SiteError('The site asked to sign in; retry once to confirm your session.', file);
   }
+  loginWallHits = 0;
   const file = await dump(name, { ...seen, rendered }).catch(() => '');
   if (loadError && !rendered) throw new SiteError(`Couldn’t reach the site: ${loadError}`, file);
   throw new SiteError(`The page didn’t contain the expected content (${fetchProblem}).`, file);
@@ -434,13 +446,26 @@ function acquire(host: string, signal?: AbortSignal | null): Promise<() => void>
     return Promise.resolve(once(release));
   }
   return new Promise((resolve, reject) => {
-    const grant = () => resolve(once(release));
+    let onAbort: (() => void) | undefined;
+    const grant = () => {
+      if (onAbort && signal) signal.removeEventListener('abort', onAbort);
+      resolve(once(release));
+    };
     state.queue.push(grant);
-    signal?.addEventListener('abort', () => {
-      const i = state.queue.indexOf(grant);
-      if (i >= 0) state.queue.splice(i, 1);
-      reject(signal.reason ?? new Error('aborted'));
-    });
+    if (signal) {
+      if (signal.aborted) {
+        const i = state.queue.indexOf(grant);
+        if (i >= 0) state.queue.splice(i, 1);
+        reject(signal.reason ?? new Error('aborted'));
+        return;
+      }
+      onAbort = () => {
+        const i = state.queue.indexOf(grant);
+        if (i >= 0) state.queue.splice(i, 1);
+        reject(signal.reason ?? new Error('aborted'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
   });
 }
 
@@ -458,9 +483,35 @@ function once(fn: () => void) {
 async function limited(host: string, signal: AbortSignal | null | undefined, run: () => Promise<Response>): Promise<Response> {
   const release = await acquire(host, signal);
   let res: Response;
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
   try {
-    res = await run();
+    // session.fetch ignores AbortSignal, so race headers against both the caller's signal and a hard timeout
+    // to prevent stalled requests (e.g. sizes()) from holding PER_HOST slots forever.
+    const timeoutErr = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Request timed out')), 30_000);
+      if (signal) {
+        onAbort = () => reject(signal.reason ?? new Error('aborted'));
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+    const req = run();
+    // If the race loses before req settles, still drain/release any late response body so nothing leaks.
+    req.then(
+      (late) => {
+        if (timer === undefined) late.body?.cancel().catch(() => {});
+      },
+      () => {},
+    );
+    res = await Promise.race([req, timeoutErr]);
+    clearTimeout(timer);
+    timer = undefined;
+    if (onAbort && signal) signal.removeEventListener('abort', onAbort);
   } catch (e) {
+    clearTimeout(timer);
+    timer = undefined;
+    if (onAbort && signal) signal.removeEventListener('abort', onAbort);
     release();
     throw e;
   }
@@ -516,7 +567,18 @@ async function withRetry(run: () => Promise<Response>, signal?: AbortSignal | nu
     const wait = Number.isFinite(after) && after > 0 ? Math.min(after, 8) * 1000 : 800 * 2 ** attempt;
     debug(`download server busy (${res.status}), retrying in ${wait} ms`);
     await res.body?.cancel().catch(() => {});
-    await new Promise((r) => setTimeout(r, wait));
+    if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, wait);
+      const onAbort = () => {
+        clearTimeout(t);
+        reject(signal?.reason ?? new Error('aborted'));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
   }
 }
 

@@ -73,7 +73,8 @@ export function cacheDir() {
 }
 
 async function removeIdle(dir: string) {
-  for (const [id, e] of entries) if (!e.active && e.dir.startsWith(dir)) entries.delete(id);
+  const prefix = dir.endsWith(path.sep) ? dir : dir + path.sep;
+  for (const [id, e] of entries) if (!e.active && (e.dir === dir || e.dir.startsWith(prefix))) entries.delete(id);
   const ids = await fs.readdir(dir).catch(() => [] as string[]);
   for (const id of ids) {
     if (![...entries.values()].some((e) => e.active && e.id === id)) await fs.rm(path.join(dir, id), { recursive: true, force: true });
@@ -126,9 +127,19 @@ async function ensureServer() {
  * Returns the local URL to read `url` through, or the original URL when the server cannot do ranged
  * requests (then there is nothing to cache chunk-wise).
  */
+function cacheKey(url: string) {
+  try {
+    const u = new URL(url);
+    u.searchParams.delete('v');
+    return u.toString();
+  } catch {
+    return url.replace(/[?&]v=\d+(&|$)/, (_, sep) => (sep === '&' ? '?' : ''));
+  }
+}
+
 export async function register(url: string): Promise<string> {
   await ensureServer();
-  const id = createHash('sha1').update(url.replace(/[?&]v=\d+/, '')).digest('hex').slice(0, 20);
+  const id = createHash('sha1').update(cacheKey(url)).digest('hex').slice(0, 20);
   let e = entries.get(id);
   if (!e) {
     const loaded = await load(id, url); // throws with the server's answer when it does not hand out the file
@@ -159,8 +170,12 @@ async function load(id: string, url: string): Promise<Entry | null> {
   // Known from a previous run?
   try {
     const meta = JSON.parse(await fs.readFile(path.join(dir, 'meta.json'), 'utf8'));
-    const files = new Set(await fs.readdir(dir));
-    const have = new Set<number>((meta.have as number[]).filter((i) => files.has(`c${i}`)));
+    const have = new Set<number>();
+    for (const i of (meta.have as number[]) ?? []) {
+      const expected = Math.min(CHUNK, meta.size - i * CHUNK);
+      const st = await fs.stat(path.join(dir, `c${i}`)).catch(() => null);
+      if (st && st.size === expected) have.add(i);
+    }
     return { id, url, dir, size: meta.size, type: meta.type, have, pending: new Map(), jobs: 0, active: 0, lastUsed: Date.now() };
   } catch {
     /* new entry */
@@ -218,16 +233,37 @@ async function fetchRun(e: Entry, first: number, n: number) {
     res = await originFetch(e.url, { headers: { Range: `bytes=${start}-${end}` } });
     if (res.status !== 206 || !res.body) throw new Error(`origin answered ${res.status}`);
     reader = res.body.getReader();
-    let buf = Buffer.alloc(0);
+    // Accumulate incoming buffers without O(n^2) concatenation per packet; concat only when flushing a full chunk.
+    const parts: Buffer[] = [];
+    let buffered = 0;
+    const drain = (n: number) => {
+      if (parts.length === 1 && parts[0].length === n) {
+        const out = parts.pop()!;
+        buffered = 0;
+        return out;
+      }
+      const all = parts.length === 1 ? parts[0] : Buffer.concat(parts, buffered);
+      const out = all.subarray(0, n);
+      const rest = all.subarray(n);
+      parts.length = 0;
+      if (rest.length) parts.push(rest);
+      buffered = rest.length;
+      return out;
+    };
     for (;;) {
       const { done, value } = await reader.read();
-      if (value) buf = Buffer.concat([buf, Buffer.from(value)]);
-      // Flush every complete chunk.
+      if (value && value.byteLength) {
+        parts.push(Buffer.from(value));
+        buffered += value.byteLength;
+      }
+      // Flush every complete chunk atomically (.tmp -> rename) so a crash never leaves a corrupt chunk.
       while (current <= ids[ids.length - 1]) {
         const need = Math.min(CHUNK, e.size - current * CHUNK);
-        if (buf.length < need) break;
-        await fs.writeFile(chunkFile(e, current), buf.subarray(0, need));
-        buf = buf.subarray(need);
+        if (buffered < need) break;
+        const target = chunkFile(e, current);
+        const tmp = `${target}.tmp`;
+        await fs.writeFile(tmp, drain(need));
+        await fs.rename(tmp, target);
         e.have.add(current);
         e.pending.get(current)?.resolve();
         e.pending.delete(current);
@@ -340,18 +376,28 @@ export function cachedRanges(localUrl: string): [number, number][] {
   return out;
 }
 
+async function dirChunkBytes(dir: string) {
+  const files = await fs.readdir(dir).catch(() => [] as string[]);
+  let bytes = 0;
+  for (const f of files) {
+    if (!/^c\d+$/.test(f)) continue;
+    const st = await fs.stat(path.join(dir, f)).catch(() => null);
+    if (st) bytes += st.size;
+  }
+  return bytes;
+}
+
 /** Keeps the cache under the size limit by deleting the least recently used files that are not playing. */
 export async function enforceLimit() {
   const dirs = await fs.readdir(root()).catch(() => [] as string[]);
   const items: { id: string; bytes: number; lastUsed: number }[] = [];
   for (const id of dirs) {
     const dir = path.join(root(), id);
-    const files = await fs.readdir(dir).catch(() => [] as string[]);
     const meta = await fs.readFile(path.join(dir, 'meta.json'), 'utf8').then(JSON.parse).catch(() => ({}));
     const live = entries.get(id);
     items.push({
       id,
-      bytes: files.filter((f) => f.startsWith('c')).length * CHUNK,
+      bytes: await dirChunkBytes(dir),
       lastUsed: live?.active ? Infinity : (live?.lastUsed ?? meta.lastUsed ?? 0),
     });
   }
@@ -368,7 +414,7 @@ export async function enforceLimit() {
 export async function cacheSize() {
   const dirs = await fs.readdir(root()).catch(() => [] as string[]);
   let total = 0;
-  for (const id of dirs) total += (await fs.readdir(path.join(root(), id)).catch(() => [])).filter((f) => f.startsWith('c')).length * CHUNK;
+  for (const id of dirs) total += await dirChunkBytes(path.join(root(), id));
   return total;
 }
 

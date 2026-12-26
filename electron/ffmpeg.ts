@@ -89,10 +89,16 @@ export function h264Encoder() {
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36';
 
+let siteReferer = (process.env.OCEAN_SITE_BASE ?? 'https://www.tejaratban.top').replace(/\/$/, '') + '/';
+
+export function setSiteReferer(base: string) {
+  siteReferer = base.replace(/\/$/, '') + '/';
+}
+
 /** Options placed before `-i` for network inputs: browser user agent, site referer, reconnects. */
 export function inputOpts(input: string, kind: 'ffmpeg' | 'ffprobe' = 'ffmpeg'): string[] {
   if (!/^https?:\/\//i.test(input)) return [];
-  const opts = ['-user_agent', UA, '-headers', 'Referer: https://www.tejaratban.top/\r\n'];
+  const opts = ['-user_agent', UA, '-headers', `Referer: ${siteReferer}\r\n`];
   if (kind === 'ffmpeg') opts.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_on_network_error', '1', '-reconnect_delay_max', '5');
   return opts;
 }

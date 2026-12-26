@@ -53,7 +53,10 @@ export class Player {
   private restartSeq = 0;
   /** Live-extracted subtitle cues per embedded track, keyed by start time (deduplicated across restarts by start time + text). */
   private liveCues = new Map<number, Map<string, Cue>>();
+  private seenPasses = new Set<string>();
   private subAsk = 0;
+  private preferredSubTrack: number | undefined;
+  private lastStartTarget = 0;
 
   constructor() {
     const v = document.createElement('video');
@@ -65,14 +68,13 @@ export class Player {
     // Cues come from several ffmpeg reads (the stream, plus a short read before each seek point). Each read
     // replaces whatever earlier reads delivered for its own stretch of the film, so reads that disagree by a few
     // hundred ms never leave duplicates or neighbouring lines on screen together.
-    const seenPasses = new Set<string>();
     ocean?.onLiveCues((sessionId, track, cues, pass) => {
       if (sessionId !== this.sessionId) return;
       let m = this.liveCues.get(track);
       if (!m) this.liveCues.set(track, (m = new Map()));
       const first = `${track}:${pass.id}`;
-      if (!seenPasses.has(first)) {
-        seenPasses.add(first);
+      if (!this.seenPasses.has(first)) {
+        this.seenPasses.add(first);
         const to = pass.kind === 'back' ? (pass.to ?? pass.from) : Infinity;
         for (const [k, c] of m) if (c.start >= pass.from - 0.001 && c.start < to) m.delete(k);
       }
@@ -100,7 +102,7 @@ export class Player {
       const now = Date.now();
       if (this.sessionId && now - this.subAsk > 4000 && !v.paused) {
         this.subAsk = now;
-        ocean?.ensureSubtitles(this.sessionId, this.time);
+        ocean?.ensureSubtitles(this.sessionId, this.time, this.preferredSubTrack);
       }
     });
     on('seeked', () => this.set({ time: this.time }));
@@ -176,13 +178,18 @@ export class Player {
   // ---------- loading ----------
   async load(input: string, opts: { title?: string; startAt?: number; autoplay?: boolean; audioLanguage?: string } = {}) {
     const token = ++this.loadToken;
+    window.clearTimeout(this.restartTimer);
+    this.restartSeq++;
     this.wantPlay = opts.autoplay ?? true;
+    this.lastStartTarget = opts.startAt ?? 0;
+    this.preferredSubTrack = undefined;
     if (this.sessionId) ocean?.closeMedia(this.sessionId);
     this.sessionId = null;
     this.video.removeAttribute('src');
     this.video.load();
     this.offset = 0;
     this.liveCues.clear();
+    this.seenPasses.clear();
     this.set({
       ...initial,
       volume: this.snap.volume, muted: this.snap.muted, rate: this.snap.rate,
@@ -223,6 +230,7 @@ export class Player {
   private async start(at: number) {
     const { mode } = this.snap;
     if (!mode || !this.snap.input) return;
+    this.lastStartTarget = at;
     if (mode === 'direct') {
       this.offset = 0;
       this.setDirect(this.snap.input);
@@ -279,15 +287,16 @@ export class Player {
   private onVideoError() {
     const err = this.video.error;
     if (!err || !this.snap.input) return;
+    const resumeAt = this.time > 0 ? this.time : this.lastStartTarget;
     // Direct playback failed (unexpected codec): fall back to ffmpeg.
     if (this.snap.mode === 'direct' && this.sessionId) {
       this.set({ mode: 'remux', plan: { mode: 'remux', reason: 'Native playback failed; repackaged with FFmpeg' } });
-      this.restartStream(this.time);
+      this.restartStream(resumeAt);
       return;
     }
     if (this.snap.mode === 'remux' && this.sessionId) {
       this.set({ mode: 'transcode', plan: { mode: 'transcode', reason: 'Repackaging failed; converting with FFmpeg' } });
-      this.restartStream(this.time);
+      this.restartStream(resumeAt);
       return;
     }
     this.set({ loading: false, playing: false, error: 'This file could not be played.' });
@@ -296,7 +305,14 @@ export class Player {
   // ---------- transport ----------
   play() {
     this.wantPlay = true;
-    if (this.snap.ended) this.seek(0);
+    if (this.snap.ended) {
+      if (this.snap.mode && this.snap.mode !== 'direct' && this.sessionId) {
+        this.set({ time: 0, ended: false });
+        void this.restartStream(0);
+        return;
+      }
+      this.seek(0);
+    }
     this.video.play().catch(() => {});
   }
   pause() {
@@ -417,6 +433,14 @@ export class Player {
     this.restartStream(this.time);
   }
 
+  /** Immediately requests live subtitle cues for an online file (even while paused) and prioritizes `track`. */
+  ensureSubtitlesNow(track?: number) {
+    this.preferredSubTrack = track;
+    if (!this.sessionId || !ocean) return;
+    this.subAsk = Date.now();
+    void ocean.ensureSubtitles(this.sessionId, this.time, track);
+  }
+
   /** Cues of an embedded track extracted live from the stream so far, sorted by time. */
   liveCuesFor(track: number): Cue[] {
     const sorted = [...(this.liveCues.get(track)?.values() ?? [])].sort((a, b) => a.start - b.start);
@@ -446,11 +470,17 @@ export class Player {
 
   unload() {
     this.loadToken++;
+    window.clearTimeout(this.restartTimer);
+    this.restartSeq++;
+    this.lastStartTarget = 0;
+    this.preferredSubTrack = undefined;
     if (this.sessionId) ocean?.closeMedia(this.sessionId);
     this.sessionId = null;
     this.video.removeAttribute('src');
     this.video.load();
     this.offset = 0;
+    this.liveCues.clear();
+    this.seenPasses.clear();
     this.set({ ...initial, volume: this.snap.volume, muted: this.snap.muted, rate: this.snap.rate });
   }
 }

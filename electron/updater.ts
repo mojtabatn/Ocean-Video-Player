@@ -103,20 +103,38 @@ export async function downloadAndInstall(onProgress: (p: UpdateProgress) => void
     if (!res.ok || !res.body) throw new Error(`Download failed (${res.status})`);
     const total = Number(res.headers.get('content-length')) || asset.size;
     const out = createWriteStream(file);
+    let writeErr: Error | null = null;
+    out.on('error', (err) => {
+      writeErr = err;
+    });
     let received = 0;
     let last = 0;
     const reader = res.body.getReader();
     for (;;) {
+      if (writeErr) throw writeErr;
       const { done, value } = await reader.read();
       if (done) break;
       received += value.length;
-      if (!out.write(value)) await new Promise<void>((r) => out.once('drain', () => r()));
+      if (!out.write(value)) {
+        await new Promise<void>((resolve, reject) => {
+          const onDrain = () => {
+            out.removeListener('error', onErr);
+            resolve();
+          };
+          const onErr = (err: Error) => {
+            out.removeListener('drain', onDrain);
+            reject(err);
+          };
+          out.once('drain', onDrain);
+          out.once('error', onErr);
+        });
+      }
       if (Date.now() - last > 150) {
         last = Date.now();
         onProgress({ received, total });
       }
     }
-    await new Promise<void>((resolve, reject) => out.end((e: Error | null | undefined) => (e ? reject(e) : resolve())));
+    await new Promise<void>((resolve, reject) => out.end((e: Error | null | undefined) => (e ? reject(e) : writeErr ? reject(writeErr) : resolve())));
     if (total && received < total) throw new Error('The download was cut short. Try again.');
     onProgress({ received, total: total || received, done: true, file });
     if (process.env.OCEAN_UPDATE_DRYRUN) return;

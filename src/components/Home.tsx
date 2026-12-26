@@ -107,7 +107,7 @@ export function Home({ onPick, onResume, onOpenFile, onOpenSettings }: Props) {
       setError(null);
       return;
     }
-    ocean?.cachedTrending().then((c) => c?.titles.length && setTitles((t) => (t?.length ? t : c.titles)));
+    ocean?.cachedTrending().then((c) => c?.titles.length && setTitles((t) => (t?.length ? t : c.titles))).catch(() => {});
     load();
     const timer = window.setInterval(() => load(true), 30 * 60 * 1000);
     return () => window.clearInterval(timer);
@@ -127,12 +127,19 @@ export function Home({ onPick, onResume, onOpenFile, onOpenSettings }: Props) {
   useEffect(() => {
     const missing = (shown ?? []).filter((t) => !t.imdb && !(t.id in ratings));
     if (!missing.length || !ocean) return;
-    ocean.imdbRatings(missing).then((r) => setRatings((cur) => ({ ...cur, ...r })));
+    ocean.imdbRatings(missing).then((r) => setRatings((cur) => ({ ...cur, ...r }))).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shown]);
+  const scrollKey = useRef('');
   useEffect(() => {
     if (!rail.current) return;
-    rail.current.scrollLeft = tab === 'trending' && !results && titles && titles.length > 1 ? CARD + GAP : 0;
+    const modeKey = `${tab}:${results ? 'search' : 'list'}`;
+    const hasTrending = tab === 'trending' && !results && !!titles && titles.length > 1;
+    // Only reset scroll position when switching tabs/search mode or when trending first loads (not on 30-min refreshes).
+    if (scrollKey.current === modeKey) return;
+    if (tab === 'trending' && !results && !titles?.length) return;
+    scrollKey.current = modeKey;
+    rail.current.scrollLeft = hasTrending ? CARD + GAP : 0;
   }, [titles, results, tab]);
 
   // Drag to scroll: follows the pointer, then snaps to the nearest poster (with a flick carrying further).

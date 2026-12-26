@@ -66,7 +66,9 @@ function ext(p: string) {
 }
 
 function mediaHandler(request: Request): Promise<Response> {
-  const filePath = decodeURIComponent(new URL(request.url).pathname.slice(1));
+  const rawPath = decodeURIComponent(new URL(request.url).pathname);
+  // Strip leading "/" only for Windows drive paths ("/C:/..."), preserving Unix absolute paths ("/Users/...").
+  const filePath = /^\/[A-Za-z]:/.test(rawPath) ? rawPath.slice(1) : rawPath;
   return fs.stat(filePath).then(
     (stat) => {
       const type = MIME[ext(filePath)] ?? 'application/octet-stream';
@@ -78,8 +80,20 @@ function mediaHandler(request: Request): Promise<Response> {
           headers: { 'Content-Type': type, 'Content-Length': String(stat.size), 'Accept-Ranges': 'bytes', 'Access-Control-Allow-Origin': '*' },
         });
       }
-      const start = range[1] ? Number(range[1]) : 0;
-      const end = range[2] ? Math.min(Number(range[2]), stat.size - 1) : stat.size - 1;
+      let start = 0;
+      let end = stat.size - 1;
+      if (range[1] === '' && range[2] !== '') {
+        start = Math.max(0, stat.size - Number(range[2]));
+      } else {
+        start = range[1] ? Number(range[1]) : 0;
+        if (range[2]) end = Math.min(Number(range[2]), stat.size - 1);
+      }
+      if (start > end || start >= stat.size) {
+        return new Response(null, {
+          status: 416,
+          headers: { 'Content-Range': `bytes */${stat.size}`, 'Access-Control-Allow-Origin': '*' },
+        });
+      }
       const body = Readable.toWeb(createReadStream(filePath, { start, end })) as ReadableStream;
       return new Response(body, {
         status: 206,
@@ -189,7 +203,7 @@ function registerIpc() {
     mediaCache.setCacheLimit(bytes);
     return mediaCache.enforceLimit();
   });
-  ipcMain.handle('media:subtitles', (_e, id: string, t: number) => engine.ensureSubtitles(id, t));
+  ipcMain.handle('media:subtitles', (_e, id: string, t: number, preferred?: number) => engine.ensureSubtitles(id, t, preferred));
   ipcMain.handle('media:keyframe', (_e, id: string, t: number, a?: number) => engine.keyframeBefore(id, t, a));
   ipcMain.handle('media:thumbnail', (_e, id: string, t: number, width: number) => engine.thumbnail(id, t, width));
   ipcMain.handle('media:extract-subtitle', (_e, id: string, index: number) => engine.extractSubtitle(id, index));

@@ -3,12 +3,14 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { OnlineDetails, OnlineTitle } from '../../shared/media';
 import { getPage, originFetch, setSiteBase, SIGNED_OUT, siteJson } from './http';
+import { setSiteReferer } from '../ffmpeg';
 import { rememberImdbId } from './ratings';
 import { fromWp, parseDetails, parseSearchPage, parseTrending } from './tejaratban-parse';
 
 /** The site moves between mirror domains; the first one that answers wins. */
 const MIRRORS = process.env.OCEAN_SITE_BASE ? [process.env.OCEAN_SITE_BASE] : ['https://www.tejaratban.top'];
 setSiteBase(MIRRORS[0]);
+setSiteReferer(MIRRORS[0]);
 const FRESH_MS = 30 * 60 * 1000;
 
 type Cache = { fetchedAt: number; titles: OnlineTitle[] };
@@ -79,7 +81,15 @@ export async function details(title: OnlineTitle): Promise<OnlineDetails> {
 
 
 const sizeCache = new Map<string, number | null>();
-const sizeKey = (url: string) => url.replace(/[?&]v=\d+/, '');
+const sizeKey = (url: string) => {
+  try {
+    const u = new URL(url);
+    u.searchParams.delete('v');
+    return u.toString();
+  } catch {
+    return url.replace(/[?&]v=\d+(&|$)/, (_, sep) => (sep === '&' ? '?' : ''));
+  }
+};
 
 /** File sizes from the download server (a one-byte ranged request each; nothing is downloaded). */
 export async function sizes(urls: string[]): Promise<Record<string, number | null>> {

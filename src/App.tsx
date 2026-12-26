@@ -17,7 +17,7 @@ import { Menu, type MenuEntry } from './components/Menu';
 import { Playlist, type PlaylistItem, type RepeatMode } from './components/Playlist';
 import { SubtitleOverlay } from './components/SubtitleOverlay';
 import { TitleBar } from './components/TitleBar';
-import { ACTIONS, eventToKey, keymap, keysFor, prettyKey, type ActionId } from './lib/actions';
+import { ACTIONS, eventToKey, isMac, keymap, keysFor, prettyKey, type ActionId } from './lib/actions';
 import { ocean } from './lib/bridge';
 import { formatTime } from './lib/format';
 import { addRecent, clearRecent, getPosition, getRecent, savePosition, tagRecent } from './lib/library';
@@ -160,12 +160,19 @@ export default function App() {
   }, []);
   const [whatsNew, setWhatsNew] = useState<{ since: string | null; from: 'start' | 'settings' }>({ since: null, from: 'settings' });
   useEffect(() => {
+    let alive = true;
+    let t: number | undefined;
     ocean?.appVersion().then((v) => {
+      if (!alive) return;
       const r = whatsNewOnStart(v);
       if (!r.show) return;
       setWhatsNew({ since: r.since, from: 'start' });
-      window.setTimeout(() => setDialog((d) => d ?? 'whatsNew'), 700);
+      t = window.setTimeout(() => setDialog((d) => d ?? 'whatsNew'), 700);
     });
+    return () => {
+      alive = false;
+      window.clearTimeout(t);
+    };
   }, []);
 
   // ---------- audio output device ----------
@@ -263,6 +270,9 @@ export default function App() {
   const play = useCallback(
     (input: string, title?: string, startAt?: number) => {
       resetPerFile();
+      autoLoadedFor.current = null;
+      lastSaved.current = 0;
+      lastRecorded.current = 0;
       const t = title ?? titleFromInput(input);
       addRecent(input, t);
       player.load(input, {
@@ -495,7 +505,7 @@ export default function App() {
     }
   }, [snap.time, snap.input, snap.duration, snap.loading, online, recordNow]);
   useEffect(() => {
-    if (snap.ended) recordNow(snap.duration, snap.duration);
+    if (snap.ended && repeat !== 'one') recordNow(snap.duration, snap.duration);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [snap.ended]);
 
@@ -578,6 +588,7 @@ export default function App() {
         // Online file: cues are extracted live alongside the video stream; no whole-file read.
         set({ label, cues: [], embedded: index, live: true });
         setSubsVisible(true);
+        player.ensureSubtitlesNow(index);
         flash(`Subtitle: ${label}`);
         return;
       }
@@ -593,7 +604,7 @@ export default function App() {
         fail(`Couldn’t load the subtitle: ${errMsg(e)}`);
       }
     },
-    [snap.info, player, flash],
+    [snap.info, player, flash, fail],
   );
 
   // Auto-load: same-name file next to the video, else the preferred embedded text track.
@@ -647,6 +658,9 @@ export default function App() {
   const goHome = useCallback(() => {
     if (snap.input) savePosition(snap.input, snap.time, snap.duration);
     if (online && !snap.ended) recordNow(snap.time, snap.duration);
+    autoLoadedFor.current = null;
+    lastSaved.current = 0;
+    lastRecorded.current = 0;
     player.unload();
     resetPerFile();
     setOnline(null);
@@ -749,7 +763,7 @@ export default function App() {
   const takeScreenshot = useCallback(async () => {
     try {
       const p = await player.screenshot();
-      if (p) notify('success', 'Saved Successfully', 'Screenshot saved to Pictures\\Ocean');
+      if (p) notify('success', 'Saved Successfully', `Screenshot saved to ${isMac ? 'Pictures/Ocean' : 'Pictures\\Ocean'}`);
     } catch (e) {
       fail(`Screenshot failed: ${errMsg(e)}`);
     }
@@ -889,7 +903,7 @@ export default function App() {
       }
     });
     return () => void off?.();
-  }, [run, checkUpdates]);
+  }, [run, checkUpdates, openSettings]);
 
   const hint = (id: ActionId) => {
     const k = keysFor(id, settings.shortcuts)[0];
@@ -1142,7 +1156,24 @@ export default function App() {
       transform: videoStyle.transform,
       filter: videoStyle.filter ?? '',
     });
-  });
+  }, [player, videoStyle.width, videoStyle.height, videoStyle.transform, videoStyle.filter]);
+
+  const canThumb = !!(snap.info?.video && !snap.info.isUrl);
+  const fetchThumbnail = useCallback((t: number) => player.thumbnail(t), [player]);
+  const retryCurrent = useCallback(async () => {
+    if (!snap.input) return;
+    if (online && ocean) {
+      const at = snap.time > 0 ? snap.time : undefined;
+      try {
+        const fresh = await ocean.onlineDetails(online.details.title);
+        playOnline(fresh, online.episode, online.source, at);
+        return;
+      } catch {
+        /* fall back to retrying the current URL */
+      }
+    }
+    play(snap.input, snap.title);
+  }, [online, snap.input, snap.title, snap.time, playOnline, play]);
 
   const primaryList = useMemo(
     () => (primary?.live && primary.embedded !== undefined ? player.liveCuesFor(primary.embedded) : (primary?.cues ?? [])),
@@ -1240,7 +1271,7 @@ export default function App() {
           <StageState
             kind={looksMissing(snap.error) ? 'missing' : 'format'}
             detail={snap.error}
-            onRetry={() => snap.input && play(snap.input, snap.title)}
+            onRetry={retryCurrent}
           />
         )}
         {osd && <div className="osd">{osd}</div>}
@@ -1290,7 +1321,7 @@ export default function App() {
         hasPrev={navInfo.hasPrev || (!!snap.input && snap.time > 5)}
         hasNext={navInfo.hasNext}
         extra={onlineExtra}
-        thumbnail={snap.info?.video && !snap.info.isUrl ? (t) => player.thumbnail(t) : undefined}
+        thumbnail={canThumb ? fetchThumbnail : undefined}
         onTogglePlay={() => player.toggle()}
         onPrev={goPrev}
         onNext={goNext}

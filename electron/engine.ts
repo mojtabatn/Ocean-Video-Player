@@ -1,6 +1,5 @@
 import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { Readable } from 'node:stream';
 import type {
   AudioTrack, Capabilities, Chapter, MediaInfo, OpenResult, PlayPlan, StreamRequest, SubtitleTrack,
 } from '../shared/media';
@@ -261,8 +260,16 @@ export async function streamArgs(req: StreamRequest): Promise<{ args: string[]; 
 
   const hasAudio = info.audio.length > 0;
   const delay = req.audioDelay;
-  // A separate audio input lets us shift audio either direction with -itsoffset.
-  if (hasAudio && delay !== 0) args.push(...net, '-itsoffset', delay.toFixed(3), ...seek, '-i', input);
+  // A separate audio input lets us shift audio either direction:
+  // positive delay uses -itsoffset; negative delay advances audio with -ss so timestamps never go negative at start=0.
+  if (hasAudio && delay !== 0) {
+    if (delay < 0) {
+      const audioSeek = Math.max(0, req.start - delay);
+      args.push(...net, '-ss', audioSeek.toFixed(3), '-i', input);
+    } else {
+      args.push(...net, '-itsoffset', delay.toFixed(3), ...seek, '-i', input);
+    }
+  }
   const audioInput = hasAudio && delay !== 0 ? 1 : 0;
 
   const transcode = req.mode === 'transcode' || req.burnSubtitle !== undefined;
@@ -305,14 +312,19 @@ export async function handleStream(request: Request): Promise<Response> {
   const s = sessions.get(sessionId);
   if (!s) return new Response('Gone', { status: 410 });
 
+  const numParam = (k: string, fallback = 0) => {
+    const v = Number(url.searchParams.get(k) ?? fallback);
+    return Number.isFinite(v) ? v : fallback;
+  };
   const b = url.searchParams.get('b');
+  const bNum = b === null || b === '' ? undefined : Number(b);
   const req: StreamRequest = {
     sessionId,
-    start: Number(url.searchParams.get('t') ?? 0),
-    audioIndex: Number(url.searchParams.get('a') ?? 0),
-    audioDelay: Number(url.searchParams.get('d') ?? 0),
+    start: Math.max(0, numParam('t', 0)),
+    audioIndex: Math.max(0, Math.floor(numParam('a', 0))),
+    audioDelay: numParam('d', 0),
     mode: url.searchParams.get('m') === 'transcode' ? 'transcode' : 'remux',
-    burnSubtitle: b === null || b === '' ? undefined : Number(b),
+    burnSubtitle: bNum !== undefined && Number.isFinite(bNum) && bNum >= 0 ? Math.floor(bNum) : undefined,
   };
 
   // One live ffmpeg per session: a new request (seek / track change) replaces the old one.
@@ -326,13 +338,49 @@ export async function handleStream(request: Request): Promise<Response> {
     stderr = (stderr + d.toString()).slice(-4000);
   });
   proc.on('close', (code) => {
+    if (s.proc === proc) s.proc = undefined;
     if (code && code !== 255 && !proc.killed) console.error(`[ffmpeg ${code}]`, stderr.trim());
   });
 
+  // Kill ffmpeg promptly if the browser cancels the stream without starting a new request.
+  request.signal?.addEventListener('abort', () => {
+    if (!proc.killed) proc.kill('SIGKILL');
+  }, { once: true });
+
   // Let ffmpeg run ahead of playback (up to 64 MB) so network hiccups on online sources don't stall.
-  const body = Readable.toWeb(proc.stdout!, {
-    strategy: new ByteLengthQueuingStrategy({ highWaterMark: 64 * 1024 * 1024 }),
-  }) as unknown as ReadableStream;
+  const srcStream = proc.stdout!;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      srcStream.on('data', (chunk: Buffer) => {
+        try {
+          controller.enqueue(new Uint8Array(chunk));
+          if (controller.desiredSize !== null && controller.desiredSize <= 0) srcStream.pause();
+        } catch {
+          if (!proc.killed) proc.kill('SIGKILL');
+        }
+      });
+      srcStream.on('end', () => {
+        try {
+          controller.close();
+        } catch {
+          /* already closed */
+        }
+      });
+      srcStream.on('error', (err) => {
+        try {
+          controller.error(err);
+        } catch {
+          /* already closed */
+        }
+      });
+    },
+    pull() {
+      srcStream.resume();
+    },
+    cancel() {
+      if (!proc.killed) proc.kill('SIGKILL');
+    },
+  }, new ByteLengthQueuingStrategy({ highWaterMark: 64 * 1024 * 1024 }));
   return new Response(body, { status: 200, headers: { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' } });
 }
 
@@ -441,15 +489,21 @@ function readLiveSubtitles(proc: ChildProcess, fd: number, sessionId: string, tr
 const SUB_BEHIND = 20;
 const SUB_SPAN = 170;
 const SUB_AHEAD = 40;
-export function ensureSubtitles(sessionId: string, t: number) {
+export function ensureSubtitles(sessionId: string, t: number, preferredTrack?: number) {
   const s = sessions.get(sessionId);
   if (!s || !s.info.isUrl) return;
-  const tracks = s.info.subtitles.filter((x) => x.kind === 'text').slice(0, 6).map((x) => x.index);
-  if (!tracks.length) return;
+  const allText = s.info.subtitles.filter((x) => x.kind === 'text').map((x) => x.index);
+  if (!allText.length) return;
+  // Always keep up to 6 text tracks, guaranteeing any explicitly selected track (even index 7+) is included.
+  const tracks =
+    preferredTrack !== undefined && allText.includes(preferredTrack)
+      ? [preferredTrack, ...allText.filter((i) => i !== preferredTrack)].slice(0, 6)
+      : allText.slice(0, 6);
   const w = s.subWin;
+  const force = preferredTrack !== undefined && !s.subProc;
   let from: number;
-  if (w && t >= w.from && t <= w.to - SUB_AHEAD) return;
-  if (w && t >= w.from && t < w.to) from = Math.max(0, w.to - 5);
+  if (!force && w && t >= w.from && t <= w.to - SUB_AHEAD) return;
+  if (!force && w && t >= w.from && t < w.to) from = Math.max(0, w.to - 5);
   else from = Math.max(0, t - SUB_BEHIND);
   const to = from + SUB_SPAN;
   s.subProc?.kill('SIGKILL');
@@ -460,6 +514,9 @@ export function ensureSubtitles(sessionId: string, t: number) {
   s.subWin = { from, to };
   proc.stdout?.on('data', () => {});
   proc.stderr?.on('data', () => {});
+  proc.on('close', () => {
+    if (s.subProc === proc) s.subProc = undefined;
+  });
   const pass: LivePass = { id: ++passCounter, kind: 'back', from, to };
   tracks.forEach((track, k) => readLiveSubtitles(proc, 3 + k, sessionId, track, -s.info.startTime, pass));
 }
