@@ -9,6 +9,18 @@ export type Release = { version: string; date: string; items: { kind: ChangeKind
  */
 export const CHANGELOG: Release[] = [
   {
+    version: '0.1.8',
+    date: '2026-12-26',
+    items: [
+      { kind: 'fixed', text: 'Online movies and series load again after the source site updated its download box.' },
+      { kind: 'fixed', text: 'Download servers can no longer get stuck when file size checks stall.' },
+      { kind: 'fixed', text: 'Local file playback now works properly on macOS/Linux, with full byte-range handling.' },
+      { kind: 'fixed', text: 'Seek-bar preview thumbnails stay cached while playing instead of resetting.' },
+      { kind: 'fixed', text: 'Online subtitles load right away even when paused, including tracks beyond the first six.' },
+      { kind: 'improved', text: 'Safer atomic disk caching, cleaner FFmpeg stream teardown, and smarter retry with fresh online links.' },
+    ],
+  },
+  {
     version: '0.1.7',
     date: '2026-11-15',
     items: [
